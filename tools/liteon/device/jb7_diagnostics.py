@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Diagnostica JB7 per Windows: solo lettura, niente pacchetti pip.
+"""Read-only JB7 diagnostics for Windows. Requires Python 3; no pip packages needed.
 
-1. Collega il lettore e, se possibile, togli il disco.
-2. Apri PowerShell come amministratore nella cartella di questo file.
-3. Esegui: py -3 .\\jb7_diagnostica.py
-4. Invia il file jb7-diagnostica-*.json indicato a schermo, anche in caso di errore.
+1. Install MakeMKV with sdftool.exe in its standard Windows installation folder.
+   Insert a readable Blu-ray data disc and wait for Windows to recognize it.
+2. Open PowerShell as administrator in the folder containing this script.
+3. Run: py -3 .\\jb7_diagnostics.py
+4. Send back the jb7-diagnostics-*.json file shown on screen, even if the test fails.
 """
 
+import base64
 import ctypes as C
 import datetime as dt
 import hashlib
@@ -15,9 +17,12 @@ import os
 from pathlib import Path
 import platform
 import struct
+import subprocess
 import sys
+import tempfile
 import time
 import traceback
+import zlib
 
 
 DRIVE_CDROM = 5
@@ -45,6 +50,9 @@ PROBES = (
     )
 )
 ALLOWED_CDBS = {(INITIAL_INQUIRY, 36)} | {(cdb, length) for _, cdb, length in PROBES}
+CAPACITY = bytes.fromhex('25 00 00 00 00 00 00 00 00 00')
+READ_LBA16 = bytes.fromhex('28 00 00 00 00 10 00 00 01 00')
+ALLOWED_CDBS.update(((CAPACITY, 8), (READ_LBA16, 2048)))
 
 
 class ScsiPassThrough(C.Structure):
@@ -265,11 +273,39 @@ def probe_summary(probes):
     return summary
 
 
+def sample_bd(win, handle, probes):
+    result = {'format': 'logical_read10', 'lba': 16, 'reads': [],
+              'raw_2072_tested': False, 'libredrive_activation_attempted': False}
+    cfg = good_data(probes['get_configuration_current'])
+    if (len(cfg) < 8 or int.from_bytes(cfg[:4], 'big') < 4
+            or int.from_bytes(cfg[6:8], 'big') not in (0x40, 0x41, 0x42, 0x43)):
+        return dict(result, outcome='no_confirmed_bd_profile')
+    capacity = win.read_cdb(handle, CAPACITY, 8)
+    result['read_capacity_10'] = capacity
+    data = good_data(capacity)
+    if len(data) != 8:
+        return dict(result, outcome='capacity_unavailable')
+    last, size = struct.unpack('>II', data)
+    result.update(last_lba=last, logical_block_bytes=size)
+    if last < 16 or size != 2048:
+        return dict(result, outcome='unexpected_capacity')
+    samples = []
+    for _ in range(2):
+        probe = win.read_cdb(handle, READ_LBA16, size)
+        sector = good_data(probe)
+        result['reads'].append({k: v for k, v in probe.items() if k != 'data_hex'})
+        if len(sector) != size:
+            return dict(result, outcome='incomplete_read')
+        result['reads'][-1]['sha256'] = hashlib.sha256(sector).hexdigest()
+        samples.append(sector)
+    return dict(result, outcome='repeat_equal' if samples[0] == samples[1] else 'repeat_mismatch')
+
+
 def collect(win, log):
     for letter in win.optical_letters():
         drive = {'drive_letter': letter, 'probes': {}}
         log['drives'].append(drive)
-        print(f'Controllo unita {letter}:', flush=True)
+        print(f'Checking drive {letter}:', flush=True)
         try:
             handle = win.open(letter)
         except OSError as exc:
@@ -290,6 +326,7 @@ def collect(win, log):
                 for name, cdb, length in PROBES:
                     drive['probes'][name] = win.read_cdb(handle, cdb, length)
                 drive['summary'] = probe_summary(drive['probes'])
+                drive['bd_sample'] = sample_bd(win, handle, drive['probes'])
         except OSError as exc:
             drive['probe_error'] = {'winerror': getattr(exc, 'winerror', None), 'message': str(exc)}
         finally:
@@ -318,7 +355,7 @@ def evaluate_ram_trial(drives):
         'reason_codes': reasons,
         'matching_drive_letters': [drive['drive_letter'] for drive in targets],
         'activation_attempted': False,
-        'optical_read_test_attempted': False,
+        'optical_read_test_attempted': any(d.get('bd_sample', {}).get('reads') for d in targets),
         'flash_fallback_available': False,
     }
 
@@ -340,10 +377,80 @@ def local_dump(directory):
     return None
 
 
+def sdf_call(exe, args):
+    try:
+        proc = subprocess.run([str(exe), *args], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              timeout=120, check=False)
+        return {'args': args, 'exit_code': proc.returncode,
+                'output': proc.stdout[:65536].decode(errors='replace'),
+                'output_truncated': len(proc.stdout) > 65536}
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {'args': args, 'error': str(exc)}
+
+
+def backup_preflight(log, directory):
+    report = log['backup_preflight'] = {
+        'outcome': 'collecting', 'flash_compatibility': 'not_verified',
+        'write_test_performed': False, 'calls': [], 'acquisitions': []}
+    paths = [Path(os.environ[key]) / 'MakeMKV' / 'sdftool.exe'
+             for key in ('ProgramFiles(x86)', 'ProgramFiles') if os.environ.get(key)]
+    exe = next((path for path in paths if path.is_file()), None)
+    targets = [d for d in log['drives'] if d.get('matches_jb7')]
+    report['tool_path'] = str(exe) if exe else None
+    if len(targets) != 1 or exe is None:
+        report['outcome'] = 'target_not_unique' if len(targets) != 1 else 'sdftool_not_found'
+        return
+    report['tool_sha256'] = hashlib.sha256(exe.read_bytes()).hexdigest()
+    device = targets[0]['drive_letter'] + ':'
+
+    def call(*args):
+        entry = sdf_call(exe, ['-d', device, *args])
+        report['calls'].append(entry)
+        return entry
+
+    info, help_result = call('--info'), call('help')
+    if (info.get('exit_code') != 0 or help_result.get('exit_code') != 0
+            or 'drive tool sdf present' not in info['output'].lower()
+            or 'dump' not in help_result['output'].lower()):
+        report['outcome'] = 'full_dump_profile_not_confirmed'
+        return
+    root = Path(tempfile.mkdtemp(prefix='jb7-backup-', dir=directory))
+    report['backup_directory'] = str(root)
+    report['embedded_file_encoding'] = 'base64(zlib(file_bytes))'
+    images = report['files_by_sha256'] = {}
+    for number in (1, 2):
+        dest = root / str(number)
+        dest.mkdir()
+        entry = call('dump', 'full', '-o', str(dest))
+        files = []
+        report['acquisitions'].append(files)
+        for path in sorted(dest.rglob('*')):
+            if path.is_file():
+                record = {'name': str(path.relative_to(dest)), 'size': path.stat().st_size}
+                files.append(record)
+                # Preserve unknown formats locally; include bounded artifacts for offline review.
+                if 0 < record['size'] <= 4 * 1024 * 1024 and len(images) < 8:
+                    data = path.read_bytes()
+                    digest = hashlib.sha256(data).hexdigest()
+                    record['sha256'] = digest
+                    if digest not in images:
+                        images[digest] = base64.b64encode(zlib.compress(data)).decode('ascii')
+        if entry.get('exit_code') != 0 or not files:
+            report['outcome'] = 'full_dump_failed'
+            return
+    a, b = report['acquisitions']
+    if len(a) == len(b) == 1 and a[0].get('sha256') and a[0]['sha256'] == b[0].get('sha256'):
+        report['outcome'] = ('two_reads_match_reviewed_stock' if a[0]['sha256'] == STOCK_HASH
+                             else 'two_matching_files_require_offline_review')
+    else:
+        report['outcome'] = 'acquisitions_require_offline_review'
+
+
 def main():
     timestamp = dt.datetime.now(dt.timezone.utc)
     directory = Path(__file__).resolve().parent
-    filename = 'jb7-diagnostica-' + timestamp.strftime('%Y%m%d-%H%M%S-%f') + '.json'
+    filename = 'jb7-diagnostics-' + timestamp.strftime('%Y%m%d-%H%M%S-%f') + '.json'
     path = directory / filename
     try:
         handle = path.open('x', encoding='utf-8')
@@ -352,12 +459,12 @@ def main():
         try:
             handle = path.open('x', encoding='utf-8')
         except OSError as exc:
-            print(f'Impossibile creare il log: {exc}', file=sys.stderr)
+            print(f'Could not create the JSON log: {exc}', file=sys.stderr)
             return 2
-    log = {'schema_version': 3, 'utc_started': timestamp.isoformat(), 'system': platform.system(),
+    log = {'schema_version': 5, 'utc_started': timestamp.isoformat(), 'system': platform.system(),
            'system_version': platform.version(), 'machine': platform.machine(),
            'python_version': platform.python_version(), 'python_pointer_bits': C.sizeof(C.c_void_p) * 8,
-           'drives': [], 'flash_read_performed': False, 'device_write_performed': False,
+            'drives': [], 'device_write_performed': False,
            'buffer_contents_read_performed': False}
     print(f'Log: {path}', flush=True)
     exit_code = 0
@@ -369,6 +476,9 @@ def main():
                 exit_code = 2
             else:
                 collect(Windows(), log)
+                print('Checking backup tool support. Please keep the drive connected.', flush=True)
+                backup_preflight(log, path.parent)
+                print('Backup result:', log['backup_preflight']['outcome'], flush=True)
                 matches = [d for d in log['drives'] if d.get('matches_jb7')]
                 if not matches:
                     log['result_note'] = 'No drive reported the expected model and revision.'
@@ -386,9 +496,9 @@ def main():
             json.dump(log, handle, indent=2, ensure_ascii=True)
             handle.write('\n')
     if exit_code:
-        print('Rilevazione incompleta. Invia comunque il log JSON.', flush=True)
+        print('Diagnostics incomplete. Please send back the JSON log anyway.', flush=True)
     else:
-        print('Diagnostica terminata. Prova RAM non eseguita: invia il log JSON.', flush=True)
+        print('Diagnostics complete. No RAM test was run. Please send back the JSON log.', flush=True)
     return exit_code
 
 
