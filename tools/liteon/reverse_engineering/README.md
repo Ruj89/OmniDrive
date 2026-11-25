@@ -202,3 +202,78 @@ un setter volatile della revisione. La diagnostica confronta i 96 byte
 effettivamente ricevuti con il template inizializzato e riporta separatamente
 le differenze dentro e fuori dal campo di refresh. È un confronto di baseline,
 non un criterio per autorizzare scritture.
+
+### Riscontro sul lettore fisico (23 novembre 2026)
+
+Nel log Windows delle 22:39:53 UTC (schema 4), il BW-16D1HT 1.01 su USB
+restituisce due risposte INQUIRY identiche di 96 byte. Rispetto al template
+inizializzato le sole differenze sono agli offset 43–53, interni al campo
+aggiornato per esemplare. Sul BD-ROM (profilo `0x0040`), due READ(10) del
+blocco logico 16 restituiscono 2.048 byte con lo stesso SHA-256. Il test
+non misura il formato raw da 2.072 byte.
+
+`flash_read_performed: false` e `optional_local_dump: null`: il file
+ricevuto è un log diagnostico, non una copia della flash. Non stabilisce
+che l'immagine stock di riferimento sia identica a quella installata,
+né convalida un formato di aggiornamento o un flasher per il JB7.
+
+### SDF A6: quale profilo corrisponde alla JB7
+
+Dall'[installer Windows ufficiale MakeMKV 2.0.0](https://www.makemkv.com/download/)
+sono stati estratti `sdftool.exe` e `appdata.tar:sdf_000000a6.bin`. SHA-256:
+
+| File | SHA-256 |
+| --- | --- |
+| Installer (confrontato col digest pubblicato) | `f4e609bd34042a95b82a37d036d099a96e4480ff43d2bbb0bee009757bd74b72` |
+| `sdftool.exe` | `3cb2fc2d0fe552f89d010396d7622bb1a56d2e51cf7af94fdfca14563b046f12` |
+| Database A6 | `3103c447dfde75730918092ca60917958f83734fb66fb1b3038c59619356c1ce` |
+
+Nel disassemblato PE, le chiamate a `0x1400077dc` da `0x1400024b3`
+e `0x140002509` hanno rami distinti per l'assenza di *Drive Tool* e
+*Drive Specific*. La distinzione si osserva anche interrogando il database.
+
+**Replay offline.** È stato eseguito il selettore Linux `makemkvcon f`
+(LibDriveIo/SdfTool 2.6, SHA-256 dell'eseguibile
+`95aa3e96455c020fdb03a705408d88504a4645174ef1f2e4a392672adc0e2fd6`),
+con **il database Windows A6** esplicitamente selezionato. Il server TIPS
+su loopback restituisce l'INQUIRY a 96 byte del log del 23 novembre e
+ricostruisce le risposte GET CONFIGURATION dai descrittori registrati
+(feature `010C`: `211302051930`; `0108`: identificativo dell'esemplare).
+Non collega il tool a un dispositivo. Riproduzione con il runner nel PATH:
+
+```sh
+python3 tools/liteon/reverse_engineering/replay_jb7_sdf_info.py \
+  .local/jb7-diagnostics-20261123-223953-375034.json /percorso/sdf_000000a6.bin makemkvcon f
+```
+
+| Selezione A6 per `ASUS / BW-16D1HT / 1.01 / W100600` | Esito del replay |
+| --- | --- |
+| Drive Specific SDF | Presente: LibreDrive `06.3`, ID `9EC5F0DCACFE`, MT1939, Original (unpatched), 1.01 |
+| Informazioni incorporate nel profilo | BD raw data: Yes; BD raw metadata: Partial |
+| Identification SDF | Presente |
+| Drive Tool SDF | **Non presente nel replay** |
+
+Il selettore ha chiesto anche `READ BUFFER` (`3c060000300000002000`),
+diverso dal descrittore letto su Windows. La sua risposta **non è nel JSON**:
+la fixture ha restituito CHECK CONDITION sintetico. Quindi l'ID è quello
+del profilo effettivamente selezionato con questi input, mentre l'assenza di
+Drive Tool non prova che il dispositivo reale risponderebbe allo stesso modo.
+`Enabled` è una stringa del profilo, non un'attivazione eseguita nel test.
+Nessuna mappa di programmazione o compatibilità di flash deriva da questo ID.
+
+**Stato al 25 novembre 2026.** Identificazione del profilo di lettura A6
+completata nel replay. Restano aperte tre verifiche distinte:
+
+1. **Selezione del Drive Tool.** Stabilire se il risultato dipenda dalla
+   risposta di 32 byte al `READ BUFFER` sopra indicato. Primo passo offline:
+   verificare nel dump stock se il comando viene rifiutato o se la risposta
+   si può ricostruire. Se dipende dallo stato del lettore o dal bridge USB,
+   basta acquisire l'esito della richiesta specifica (dati o status/sense);
+   non serve ripetere tutta la diagnostica.
+2. **Installazione.** Anche un Drive Tool presente non prova che accetti il
+   `.bin` decodificato e programmi tutti gli intervalli previsti. Per la
+   candidata INQUIRY-94 la verifica deve coprire le due modifiche al codice
+   e i due tag d'integrità, preservando il resto dell'immagine.
+3. **Dumping BD.** Né la stringa `BD raw data read: Yes` né il marcatore
+   INQUIRY-94 dimostrano che l'host riceva 2.072 byte per settore. Manca un
+   campione su disco di riferimento che verifichi anche i 24 byte aggiuntivi.
