@@ -116,7 +116,7 @@ già disponibili, aggiungere alla configurazione
 `-DJB7_STOCK=/percorso/lettura1.bin -DJB7_SECOND_READ=/percorso/lettura2.bin`.
 Non è un comando di acquisizione: senza il secondo file si rilegge solo
 il dump locale. La build rifiuta input diversi dallo stock revisionato.
-L'ASM `asm/ASUS_BW-16D1HT_1.01.asm` deve riprodurre esattamente le due
+L'ASM `asm/liteon/jb7_inquiry94.asm` deve riprodurre esattamente le due
 modifiche di istruzioni della prova. Dopo il ricalcolo dei CMAC, il builder
 scrive un file temporaneo sul computer, lo rilegge integralmente e pubblica
 `ASUS_BW-16D1HT_1.01_INQUIRY94.experimental.bin` nella directory di build.

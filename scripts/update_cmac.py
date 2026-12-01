@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 from pathlib import Path
 import struct
 import sys
@@ -12,7 +13,20 @@ cmac_range_size = struct.calcsize(cmac_range_fmt)
 
 parser = argparse.ArgumentParser()
 parser.add_argument("firmware_file")
+parser.add_argument("--jb7-stock", type=Path, help="Verify the JB7 source and preserved flash tail")
 args = parser.parse_args()
+
+if args.jb7_stock:
+    stock = args.jb7_stock.read_bytes()
+    candidate = Path(args.firmware_file).read_bytes()
+    # The optical firmware is the same in the reference and physical readbacks.
+    # The trailing flash contains per-drive state; carry it through verbatim.
+    if (len(stock) != 0x200000 or len(candidate) != len(stock)
+            or hashlib.sha256(stock[:0x1d0000]).hexdigest()
+            != 'cc3e9a4b1535d6f45ac633b409dfcf80a75e61ddcdeaedef0400dcdc08bf0cce'
+            or candidate[0x1d0000:] != stock[0x1d0000:]
+            or candidate[:0x17000] != stock[:0x17000]):
+        parser.error("Expected the reviewed JB7 1.01 firmware with its original boot region and flash tail")
 
 # MT1939 uses a native word sum; preserve the historical CMAC path otherwise.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools/liteon/patch_build'))

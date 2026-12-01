@@ -3,6 +3,7 @@
 import hashlib
 import importlib.util
 from pathlib import Path
+import re
 import struct
 import unittest
 
@@ -95,6 +96,81 @@ class Jb7ReadPathTests(unittest.TestCase):
             with self.subTest(table=hex(base)):
                 self.assertEqual(self.entries(base, 3),
                                  [(0x228, standard), (0x2a8, standard), read_cd])
+
+    @unittest.skipUnless(importlib.util.find_spec('unicorn'), 'Offline analysis requires Unicorn')
+    def test_omnidrive_read_capacity_probes_xgd_once_after_recognition(self):
+        from unicorn import Uc, UC_ARCH_ARM, UC_HOOK_CODE, UC_HOOK_MEM_WRITE, UC_MODE_THUMB
+        from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0
+        from unicorn.arm_const import UC_ARM_REG_R1, UC_ARM_REG_SP
+
+        version = re.findall(r'equ\s+(\d+)', (ROOT / 'asm/version.asm').read_text())
+        path = ROOT / 'patched_firmware' / f'ASUS_BW-16D1HT_1.01_OmniDrive-{".".join(version)}.bin'
+        if not path.is_file():
+            self.skipTest('Build the JB7 OmniDrive target first')
+        image = path.read_bytes()
+        uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+        for base, size in ((0, len(image)), (0x01000000, 0x200000), (0x01ff9000, 0x3000),
+                           (0x02000000, 0x3000), (0x04040000, 0x1000), (0x04082000, 0x1000)):
+            uc.mem_map(base, size)
+        uc.mem_write(0, image)
+        uc.mem_write(0x35c, image[0x1035c:0x10380])  # Native readiness read-and-clear alias.
+        disc = 0x01100000
+        for address, value in ((0x02000df0, 0x01000000), (0x02000df4, 0x100000),
+                               (0x02000f54, 0x3086f), (0x02000e18, 0x30aa3),
+                               (0x02000e1c, 0x30500), (0x02000e28, 4),
+                               (0x04082100, 0x01000000)):
+            uc.mem_write(address, struct.pack('<I', value))
+        for address, value in ((0x01ff9dd4, b'\x44'), (0x01ffb07f, b'\x01'),
+                               (0x01ffb079, b'\x7f'), (0x01ffafc2, b'\x01'),
+                               (0x02000de4, b'\x01'), (disc + 0x5800, b'\x01'),
+                               (disc + 0x5008, bytes.fromhex('00fcf9c3'))):
+            uc.mem_write(address, value)
+
+        attempts = []
+        response = []
+
+        def word(address):
+            return int.from_bytes(uc.mem_read(address, 4), 'little')
+
+        def optical_boundary(machine, address, _size, _data):
+            if address == 0xcc8ae:
+                machine.reg_write(UC_ARM_REG_R0, 1)  # TOC acquired.
+            elif address == 0x1583dc:
+                attempts.append((word(0x02000e1c), word(0x02000e28), machine.reg_read(UC_ARM_REG_R0),
+                                 machine.reg_read(UC_ARM_REG_R1), machine.mem_read(0x01ffb079, 1)[0]))
+                machine.reg_write(UC_ARM_REG_R0, len(attempts) == 2)
+                machine.mem_write(0x02000df8, b'\x05\x11\x03')
+            else:
+                self.assertEqual((machine.reg_read(UC_ARM_REG_R0), machine.reg_read(UC_ARM_REG_R1)),
+                                 (0x6800, 14))
+                machine.mem_write(disc + 0x6800, b'\xe1')
+                machine.mem_write(disc + 0x680c, bytes.fromhex('0020339f'))
+            machine.reg_write(UC_ARM_REG_PC, machine.reg_read(UC_ARM_REG_LR))
+
+        for address in (0xcc8ae, 0x1583dc, 0x15799a):
+            uc.hook_add(UC_HOOK_CODE, optical_boundary, begin=address, end=address)
+        uc.hook_add(UC_HOOK_MEM_WRITE, lambda _u, _access, _address, _size, value, _data: response.append(value),
+                    begin=0x040400a8, end=0x040400a8)
+
+        def run(entry, stop=0x02000000):
+            uc.reg_write(UC_ARM_REG_SP, 0x02002ff0)
+            uc.reg_write(UC_ARM_REG_LR, stop | 1)
+            uc.emu_start(entry | 1, stop, count=5000)
+            self.assertEqual(uc.reg_read(UC_ARM_REG_PC), stop)
+
+        run(0xa4cf6, 0xa4cfa)
+        self.assertEqual(attempts, [])
+        self.assertEqual(word(disc + 0x6ffc), 0x58474450)
+        run(0xaa3fc)  # Native DVD table selection.
+        uc.mem_write(0x02000ee0, b'\x25' + bytes(11))
+        for _ in range(2):
+            response.clear()
+            run(0x18000)
+            self.assertEqual(attempts, [(0x312f0, 16, 0, 16, 1), (0x31330, 16, 0, 16, 1)])
+            self.assertEqual(word(disc + 0x6ffc), 0)
+            self.assertEqual(int.from_bytes(bytes(response[:4]), 'big'), 3825923)
+            self.assertEqual((word(0x02000e1c), word(0x02000e28)), (0x30500, 4))
+            self.assertEqual(uc.mem_read(0x02000df8, 3), bytes(3))
 
     @unittest.skipUnless(importlib.util.find_spec('unicorn'), 'Offline analysis requires Unicorn')
     def test_native_media_selector_for_all_input_bytes(self):

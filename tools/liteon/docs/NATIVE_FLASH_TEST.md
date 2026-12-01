@@ -3,7 +3,7 @@
 For the consolidated handoff ZIP, use [FLASH_MT1939_IT.md](FLASH_MT1939_IT.md).
 It supports a guarded direct update with --force-source and fresh live backups; the earlier bundles
 and historical baseline paths below are not required for that procedure.
-The current runner pins the watchdog candidate `db7979b1…`; the instructions
+The current runner pins the XGD candidate `e9691709…`; the instructions
 below describe the older read-preparation candidate and require its archived
 runner. See [MT1939_WII_WATCHDOG_IT.md](MT1939_WII_WATCHDOG_IT.md).
 

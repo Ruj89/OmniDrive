@@ -19,9 +19,10 @@ import restore_original as restore
 import stage_update as staging
 from read_flash import SgDevice, ReadError, probe, dump as read_dump
 
-PATCH_SHA256 = 'db7979b10529b30732935dea22f12b4560f63316fc8da6fd6dac5eb3b951e413'
-PATCH_STAGED_SHA256 = 'fd78ec34cc239d5589ced7bc5a5152217340f87defccb71c29e0ea10f9843603'
-PATCH_RAW_SHA256 = 'fca70becd9db7ae28253fec388db3ba6fd834889de08d73a161348c82e92dc5f'
+# XGD candidate from 46828af (deferred DVD READ CAPACITY probe).
+PATCH_SHA256 = 'e96917094cd65dfc0ef632b6a5162fe9bb1ddd949b7122a5ad92ff529a00aab7'
+PATCH_STAGED_SHA256 = '7e2d226a97022515d6a7c77b3399128bb670a9f4c76213f1154a985df45a80d8'
+PATCH_RAW_SHA256 = 'fcaff19ad698864f52e7709f92e503f28b28c00ab911cdcbe78a7d136752ea83'
 sha, require = staging.sha, staging.require
 MANIFEST = {'format': 'bw12b1lt-native-trial-v1',
             'original_sha256': staging.IMAGE_SHA256, 'patched_sha256': PATCH_SHA256,

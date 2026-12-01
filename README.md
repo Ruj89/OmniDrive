@@ -63,3 +63,13 @@ Currently the recommended method to flash the drives is to use `sdftool` which c
 
 See [LiteOn research and port status](tools/liteon/README.md) for the experimental
 profile, native adapter and validation evidence. Full OmniDrive support is pending.
+
+## Experimental ASUS BW-16D1HT 1.01 (JB7)
+
+Place the decoded 2 MiB stock image at `firmware/ASUS_BW-16D1HT_1.01.bin`.
+The normal build also produces `patched_firmware/ASUS_BW-16D1HT_1.01_OmniDrive-1.0.4.bin`;
+to build it separately, run `cmake --build build --target ASUS_BW_16D1HT_1_01`.
+The build checks the stock firmware region, preserves the per-drive flash tail,
+and updates the JB7 CMACs. The XGD security-sector probe runs on the first DVD
+READ CAPACITY after disc recognition. This port has offline checks; installation and
+raw-sector reads on hardware still need validation.

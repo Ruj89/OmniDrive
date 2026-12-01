@@ -46,7 +46,8 @@ counterparts were established by reading both functions, not by the score.
 | `CDLeadOutPatchAddr0-6` | `0xe4a28`, `0x1bd770`, `0x1bd7d4`…`0x1bd8aa` | |
 | `BDIdentifierPatchAddr1-3` | `0x133926`, `0x13392d`, `0x1339d4` | "BD" signature and disc-type letter checks of the DI classifier |
 | `BDIdentifierPatchAddr4` | — | Second W/U/R/O check only exists on MT1959 (and is reached only for 'R') |
-| `ReadDVDTOCHookAddr` | `0xa24d4` → `Mt1939ReadDVDTOCHook` | XGD + Nintendo BCA, native layer state |
+| `ReadDVDTOCHookAddr` | `0xa24d4` → `Mt1939ReadDVDTOCHook` | Nintendo BCA; marks XGD pending on dual-layer OTP |
+| DVD READ CAPACITY | `0x1b500` → `Mt1939DVDReadCapacityHook` | Probes XGD once after DVD setup using the native layer check and an area-0 read |
 | `SetBDCharacteristicsHookAddr` | `0xa1e10` → `Mt1939SetBDCharacteristicsHook` | Wii U DI, native inclusive end |
 | `DVDCharacteristicsPatch` (overlay `0x01f96daa`) | `0xcbb50` → `Mt1939DVDCharacteristicsHook` | Unknown book types → DVD-ROM; see below |
 | `DVDTOCReadPatch` (overlay `0x01f976c2`) | `0xcc16a` = `0x01` | Control-data read failure returns success (NR/RVT-R) |

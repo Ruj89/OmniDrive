@@ -140,7 +140,7 @@ def main(argv=None):
             with tempfile.TemporaryDirectory() as directory:
                 work = Path(directory)
                 (work / 'input.bin').write_bytes(stock)
-                subprocess.run([args.armips, str(ROOT / 'asm/ASUS_BW-16D1HT_1.01.asm'),
+                subprocess.run([args.armips, str(ROOT / 'asm/liteon/jb7_inquiry94.asm'),
                                 '-strequ', 'InputImage', 'input.bin',
                                 '-strequ', 'OutputImage', 'assembled.bin'],
                                cwd=work, check=True, timeout=30)

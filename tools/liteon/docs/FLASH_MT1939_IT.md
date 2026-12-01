@@ -1,5 +1,8 @@
 # ASUS BW-12B1LT 1.03 MT1939: aggiornamento diretto
 
+Questa procedura descrive il pacchetto watchdog storico e usa il runner
+incluso nel pacchetto. Il runner corrente è vincolato al candidato XGD `e9691709…`.
+
 Il pacchetto `dist/bw12b1lt-mt1939-watchdog-fix.zip` applica direttamente il nuovo firmware:
 SHA-256 `db7979b10529b30732935dea22f12b4560f63316fc8da6fd6dac5eb3b951e413`.
 La nuova correzione inizializza contatore e timestamp nativi prima di ogni

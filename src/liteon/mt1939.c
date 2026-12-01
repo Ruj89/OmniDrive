@@ -4,7 +4,7 @@
  * directly wherever MT1939 has the same native mechanism as MT1959. This file
  * only provides what differs: shared-ABI functions without a native MT1939
  * equivalent, and hooks for native code that MT1959 does not have. All fixed
- * addresses are labels in asm/ASUS_BW-12B1LT_1.03.asm. No data or RAM is
+ * addresses are labels in the drive's ASM profile. No data or RAM is
  * allocated; like main.c, a raw read is marked in the CDB itself.
  */
 #include "../defs.h"
@@ -33,6 +33,10 @@ extern DWORD MtNativeReady(DWORD mode);
 extern void MtNativeReadPrepare(void);
 extern void MtNativeReadAccount(void);
 extern DWORD MtNativeDVDCharacteristics(DWORD pfi);
+extern void MtNativeDVDReadCapacity(void);
+#ifdef OMNIDRIVE_JB7
+extern DWORD Jb7DVDReadCheckLayer(DWORD discType);
+#endif
 
 static DWORD be32(const BYTE *p) {
     return ((DWORD)p[0] << 24) | ((DWORD)p[1] << 16) |
@@ -41,9 +45,15 @@ static DWORD be32(const BYTE *p) {
 
 /* MT1939 has no sense function; the native REQUEST SENSE reads these bytes. */
 void ReturnSense(int key, int code, int qualifier) {
+#ifdef OMNIDRIVE_JB7
+    MtSense[2] = key;
+    MtSense[1] = code;
+    MtSense[0] = qualifier;
+#else
     MtSense[0] = key;
     MtSense[1] = code;
     MtSense[2] = qualifier;
+#endif
 }
 
 /* main.c's spoofed READ(12) with the raw bit (DVD/BD raw reads). */
@@ -92,13 +102,48 @@ void ReadDVDRAMData(DWORD fua) {
 DWORD DVDCheckLayer(DWORD discType) {
     if (cdb[1] & 4)
         startAddress = dvd_psn(be32(cdb + 2));
+#ifdef OMNIDRIVE_JB7
+    return Jb7DVDReadCheckLayer(discType);
+#else
     return MtNativeDVDCheckLayer(discType);
+#endif
 }
 
-/* EnableXGD retries keep their requested PSN across native reader work. */
+/* MT1939 reads the XGD security sector with a linear address, the native
+ * layer check and area 0. Keep the requested PSN for EnableXGD's retries. */
 DWORD ReadDiscData(DWORD discArea, BYTE sectorCount) {
     DWORD address = startAddress;
+    DWORD check = 0;
+    BYTE xgd = discArea == 8;
+    if (xgd) {
+        startAddress = dvd_psn(address);
+        transferLength = sectorCount;
+        check = MtNativeDVDCheckLayer(2);
+        discArea = 0;
+    }
+#ifndef OMNIDRIVE_JB7
+    DWORD linear = startAddress;
+    BYTE layer = seekLayer;
+#else
+    (void)check;
+#endif
     DWORD result = MtNativeReadDiscData(discArea, sectorCount);
+#ifndef OMNIDRIVE_JB7
+    /* Keep the trace in the XGD candidate tested on the BW-12B1LT. */
+    if (xgd) {
+        volatile DWORD *trace = (volatile DWORD *)(memoryStart + discStructOffset + 0x6fb0);
+        if (address == 0xfd0210 || trace[0] != 0x58474454)
+            trace[1] = 0;
+        DWORD n = trace[1];
+        trace[0] = 0x58474454; /* "XGDT" */
+        if (n < 5) {
+            trace[2 + 3 * n] = linear;
+            trace[3 + 3 * n] = (check & 0xff) << 24 | layer << 16 | (result & 0xffff);
+            trace[4 + 3 * n] = MtSense[0] << 16 | MtSense[1] << 8 | MtSense[2];
+            trace[1] = n + 1;
+        }
+    }
+#endif
     startAddress = address;
     return result;
 }
@@ -201,16 +246,30 @@ DWORD Mt1939DVDCharacteristicsHook(DWORD pfi) {
     return MtNativeDVDCharacteristics(pfi);
 }
 
+/* Defer the XGD probe until the DVD read setup has completed. */
+#define XGD_PENDING 0x58474450 /* "XGDP" */
+static volatile DWORD *xgd_pending(void) {
+    return (volatile DWORD *)(memoryStart + discStructOffset + 0x6ffc);
+}
+
 DWORD Mt1939ReadDVDTOCHook(DWORD unk) {
     DWORD result = ReadDVDTOC(unk);
     if (result) {
-        DWORD savedStart = startAddress, savedLength = transferLength;
-        BYTE savedLayer = seekLayer;
-        BYTE sense0 = MtSense[0], sense1 = MtSense[1], sense2 = MtSense[2];
-        if (MtDVDLayers && !MtDVDPTP) EnableXGD();
+        *xgd_pending() = MtDVDLayers && !MtDVDPTP ? XGD_PENDING : 0;
         // If Nintendo Disc, enable BCA
         if ((ReadDiscStructMemDWORD(0x5000) >> 24) == 0xff)
             WriteDiscStructMemByte(0x5010, 0x80);
+    }
+    return result;
+}
+
+void Mt1939DVDReadCapacityHook(void) {
+    if (*xgd_pending() == XGD_PENDING) {
+        *xgd_pending() = 0;
+        DWORD savedStart = startAddress, savedLength = transferLength;
+        BYTE savedLayer = seekLayer;
+        BYTE sense0 = MtSense[0], sense1 = MtSense[1], sense2 = MtSense[2];
+        EnableXGD();
         startAddress = savedStart;
         transferLength = savedLength;
         seekLayer = savedLayer;
@@ -218,7 +277,7 @@ DWORD Mt1939ReadDVDTOCHook(DWORD unk) {
         MtSense[1] = sense1;
         MtSense[2] = sense2;
     }
-    return result;
+    MtNativeDVDReadCapacity();
 }
 
 /* Empty Wii U DI: the native parser treats the end PSN as inclusive. */
