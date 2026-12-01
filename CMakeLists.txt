@@ -35,7 +35,6 @@ foreach(firmware_file ${firmware_list})
     set(patched_firmware "${CMAKE_SOURCE_DIR}/patched_firmware/${patched_firmware_name}")
     set(assembled_firmware "${patched_firmware}")
     set(armips_args)
-    set(finalizer_args)
     set(publish_firmware)
     set(platform_dependencies)
     if(firmware_name STREQUAL "ASUS_BW-12B1LT_1.03")
@@ -48,14 +47,13 @@ foreach(firmware_file ${firmware_list})
                         -strequ PatchedImage "${assembled_firmware}"
                         -strequ OmniDriveLibrary "$<TARGET_FILE:OmniDrive>"
                         -strequ MT1939Library "$<TARGET_FILE:OmniDriveJB7>")
-        set(finalizer_args --jb7-stock "${firmware_file}")
         set(publish_firmware COMMAND "${CMAKE_COMMAND}" -E rename "${assembled_firmware}" "${patched_firmware}")
     else()
         list(APPEND platform_dependencies "${CMAKE_SOURCE_DIR}/asm/main.asm" "${CMAKE_SOURCE_DIR}/asm/mmio.asm")
     endif()
     add_custom_command(OUTPUT "${patched_firmware}"
             COMMAND armips ${firmware_name}.asm ${armips_args}
-            COMMAND "${Python3_EXECUTABLE}" ../scripts/update_cmac.py "${assembled_firmware}" ${finalizer_args}
+            COMMAND "${Python3_EXECUTABLE}" ../scripts/update_cmac.py "${assembled_firmware}"
             ${publish_firmware}
             DEPENDS OmniDrive ${platform_dependencies}
                     "${firmware_file}"

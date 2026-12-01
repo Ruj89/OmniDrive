@@ -8,8 +8,8 @@
 .if filesize(StockImage) != 0x200000
     .error "Expected a decoded 2 MiB JB7 1.01 firmware"
 .endif
-.if readu32(StockImage, 0x1A696C) != 0x31302E31 || readu32(StockImage, 0x1A7000) != 0x300
-    .error "Unexpected JB7 INQUIRY revision or common command table"
+.if readascii(StockImage, 0x1A6954, 28) != "ASUS    BW-16D1HT       1.01" || readu32(StockImage, 0x1A7000) != 0x300
+    .error "Unexpected JB7 INQUIRY identity or common command table"
 .endif
 .if readu32(StockImage, 0x1A7148) != 0x225 || readu32(StockImage, 0x1A714C) != 0x154EEF
     .error "Unexpected JB7 DVD READ CAPACITY table entry"

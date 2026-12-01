@@ -6,23 +6,35 @@ from pathlib import Path
 MT1959_CMAC_KEY = bytes.fromhex('BD209408E35E526A36235234434FE8AB')
 cmac_range_fmt = '<3L16s'
 cmac_range_size = struct.calcsize(cmac_range_fmt)
+JB7_IDENTITY_OFFSET = 0x1a6954
+JB7_IDENTITY = b'ASUS    BW-16D1HT       1.01'
+JB7_STOCK = Path(__file__).resolve().parents[1] / 'firmware/ASUS_BW-16D1HT_1.01.bin'
 
 parser = argparse.ArgumentParser()
-parser.add_argument("firmware_file")
-parser.add_argument("--jb7-stock", type=Path, help="Verify the JB7 source and preserved flash tail")
+parser.add_argument("firmware_file", type=Path)
 args = parser.parse_args()
 
-image = bytearray(Path(args.firmware_file).read_bytes())
-if args.jb7_stock:
-    stock = args.jb7_stock.read_bytes()
-    # The boot and executable regions match across reviewed JB7 readbacks.
-    # The remaining flash includes per-drive state and passes through verbatim.
+image = bytearray(args.firmware_file.read_bytes())
+if image[JB7_IDENTITY_OFFSET:JB7_IDENTITY_OFFSET + len(JB7_IDENTITY)] == JB7_IDENTITY:
+    try:
+        stock = JB7_STOCK.read_bytes()
+    except OSError as error:
+        parser.error(f"Cannot read JB7 stock firmware at {JB7_STOCK}: {error.strerror}")
+    # The trailing flash contains per-drive state and must pass through verbatim.
     if (len(stock) != 0x200000 or len(image) != len(stock)
             or hashlib.sha256(stock[:0x1d0000]).hexdigest()
             != 'cc3e9a4b1535d6f45ac633b409dfcf80a75e61ddcdeaedef0400dcdc08bf0cce'
-            or image[:0x17000] != stock[:0x17000]
             or image[0x1d0000:] != stock[0x1d0000:]):
         parser.error("Expected the reviewed JB7 1.01 firmware with its original boot region and flash tail")
+
+    # Previously finalized images may already contain new tags in the boot region.
+    # Mask only the tags that the CMAC pass below will overwrite.
+    boot = image[:0x17000]
+    for offset in range(0x10400, 0x10400 + 16 * cmac_range_size, cmac_range_size):
+        if stock[offset:offset + 4] != b'\xff' * 4:
+            boot[offset + 12:offset + cmac_range_size] = stock[offset + 12:offset + cmac_range_size]
+    if boot != stock[:0x17000]:
+        parser.error("Expected the original JB7 1.01 boot region outside the CMAC tags")
 
 # The PLDS MT1939 profile uses native LE32 word sums. Match its identity so
 # the HLDS profiles, including JB7, keep the CMAC path.
@@ -32,7 +44,7 @@ if len(image) == 0x200000 and image[0x1c6f40:0x1c6f40 + len(identity)] == identi
                                (0x1d0000, 0x1dfff8, 0x1dfff8)):
         checksum = sum(word[0] for word in struct.iter_unpack('<I', image[start:end])) & 0xffffffff
         struct.pack_into('<I', image, offset, checksum)
-    Path(args.firmware_file).write_bytes(image)
+    args.firmware_file.write_bytes(image)
     print('MT1939 image: native word sums set; MT1959 CMAC skipped')
     raise SystemExit(0)
 del image
