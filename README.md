@@ -60,6 +60,13 @@ Key:
 ## Flashing
 Currently the recommended method to flash the drives is to use `sdftool` which comes as part of [MakeMKV](https://makemkv.com/). The BU40N firmware should work with all slim drives and the BW-16D1HT 3.02 firmware should work with desktop MT1959 drives.
 
-The BW-16D1HT 1.01 profile is experimental and targets MT1939 (JB7). Installation and raw disc reads on this profile have not been verified on hardware.
-
 [Redumper](https://github.com/superg/redumper) has initial support for flashing, but cannot cross-flash drives yet.
+
+### Experimental MT1939 profiles
+
+- **ASUS BW-16D1HT 1.01 (JB7):** Build with `cmake --build build --target ASUS_BW_16D1HT_1_01`. The build verifies the stock firmware region, preserves the per-drive flash tail, and updates the CMACs. Installation and raw disc reads still need hardware validation. See the [Windows OmniDrive trial](tools/liteon/docs/JB7_OMNIDRIVE_WINDOWS.md) and the separate [INQUIRY-94 experiment](tools/liteon/reverse_engineering/README.md#candidata-offline-e-limite-della-prova-fisica).
+- **ASUS BW-12B1LT 1.03:** See the [Lite-On port status and validation tools](tools/liteon/README.md).
+
+## Utilities
+
+The [PS3 Blu-ray firmware extractor](tools/ps3/extract_bd_firmware.py) extracts drive update images from a local `PS3UPDAT.PUP`.

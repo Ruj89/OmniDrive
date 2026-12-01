@@ -1,5 +1,13 @@
 cmake_minimum_required(VERSION 3.26)
 
+option(JB7_OFFLINE_ONLY "Configure only the offline JB7 INQUIRY-94 experiment" OFF)
+if(JB7_OFFLINE_ONLY)
+    project(OmniDriveJB7 LANGUAGES NONE)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    include(cmake/jb7_inquiry94.cmake)
+    return()
+endif()
+
 if (NOT CMAKE_TOOLCHAIN_FILE)
     set(CMAKE_TOOLCHAIN_FILE "${CMAKE_SOURCE_DIR}/arm-toolchain.cmake")
 endif()
@@ -15,6 +23,7 @@ add_library(OmniDrive STATIC
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 file(MAKE_DIRECTORY "${CMAKE_SOURCE_DIR}/patched_firmware")
+include(cmake/jb7_inquiry94.cmake)
 
 if(EXISTS "${CMAKE_SOURCE_DIR}/firmware/ASUS_BW-12B1LT_1.03.bin")
     add_library(OmniDriveMT1939 STATIC src/mt1939.c)
@@ -39,7 +48,8 @@ foreach(firmware_file ${firmware_list})
     set(publish_firmware)
     set(platform_dependencies)
     if(firmware_name STREQUAL "ASUS_BW-12B1LT_1.03")
-        list(APPEND platform_dependencies OmniDriveMT1939)
+        list(APPEND platform_dependencies OmniDriveMT1939
+                    "${CMAKE_SOURCE_DIR}/asm/liteon/mt1939.asm")
     elseif(firmware_name STREQUAL "ASUS_BW-16D1HT_1.01")
         list(APPEND platform_dependencies OmniDriveJB7 "${CMAKE_SOURCE_DIR}/asm/mmio.asm")
         # Keep the final image unpublished until the stock check and CMAC update succeed.
@@ -62,12 +72,13 @@ foreach(firmware_file ${firmware_list})
                     "${CMAKE_SOURCE_DIR}/asm/${firmware_name}.asm"
                     "${CMAKE_SOURCE_DIR}/asm/version.asm"
                     "${CMAKE_SOURCE_DIR}/scripts/update_cmac.py"
+                    "${CMAKE_SOURCE_DIR}/scripts/finalize_native.py"
             WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}/asm
             COMMENT "Patching firmware ${firmware_name}.bin"
             VERBATIM
     )
     string(MAKE_C_IDENTIFIER ${firmware_name} target_name)
-    add_custom_target(${target_name} ALL 
+    add_custom_target(${target_name} ALL
             DEPENDS "${patched_firmware}"
     )
 endforeach()
