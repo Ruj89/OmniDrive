@@ -94,13 +94,33 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(diag.sense_fields(fixed), expected)
         self.assertIsNone(diag.sense_fields(fixed[:-1]))
 
-    def test_expanded_commands_are_standard_read_only_and_buffer_is_descriptor_only(self):
+    def test_read_buffer_allowlist_has_only_descriptor_and_exact_boot_probe(self):
         self.assertEqual({cdb[0] for cdb, _ in diag.ALLOWED_CDBS}, {0x12, 0x25, 0x28, 0x3c, 0x46, 0x5a})
-        self.assertEqual([(cdb, n) for cdb, n in diag.ALLOWED_CDBS if cdb[0] == 0x3c],
-                         [(bytes.fromhex('3c 03 00 00 00 00 00 00 04 00'), 4)])
+        self.assertEqual({(cdb, n) for cdb, n in diag.ALLOWED_CDBS if cdb[0] == 0x3c},
+                         {(bytes.fromhex('3c030000000000000400'), 4),
+                          (bytes.fromhex('3c060000300000002000'), 32)})
         for _, cdb, length in diag.PROBES:
             alloc = cdb[4] if cdb[0] == 0x12 else int.from_bytes(cdb[7:9], 'big')
             self.assertEqual(alloc, length)
+
+    def test_boot_only_mode_stops_after_the_single_targeted_read(self):
+        from unittest.mock import Mock, call
+
+        win = Mock()
+        win.optical_letters.return_value = ['D']
+        win.read_cdb.side_effect = [
+            {'winerror': 0, 'scsi_status': 0, 'data_hex': RESPONSE.hex()},
+            {'winerror': 0, 'scsi_status': 0, 'data_hex': bytes(32).hex()},
+        ]
+        log = {'drives': [], 'buffer_contents_read_performed': False}
+        with contextlib.redirect_stdout(io.StringIO()):
+            diag.collect(win, log, boot_id_only=True)
+        self.assertEqual(win.read_cdb.call_args_list, [
+            call(win.open.return_value, diag.INITIAL_INQUIRY, 36),
+            call(win.open.return_value, diag.SDF_BOOT_ID, 32),
+        ])
+        self.assertTrue(log['buffer_contents_read_attempted'])
+        self.assertTrue(log['buffer_contents_read_performed'])
 
     def test_bd_sample_reports_only_verified_logical_reads(self):
         from unittest.mock import Mock

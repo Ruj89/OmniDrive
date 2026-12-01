@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Read-only JB7 diagnostics for Windows. Requires Python 3; no pip packages needed.
+"""JB7 diagnostics for Windows. Requires Python 3; no pip packages needed.
 
-1. Install MakeMKV with sdftool.exe in its standard Windows installation folder.
-   Insert a readable Blu-ray data disc and wait for Windows to recognize it.
+1. For the optional logical read test, insert a readable Blu-ray data disc
+   and wait for Windows to recognize it.
 2. Open PowerShell as administrator in the folder containing this script.
 3. Run: py -3 .\\jb7_diagnostics.py
 4. Send back the jb7-diagnostics-*.json file shown on screen, even if the test fails.
+
+The optional --sdf-backup invokes an external MakeMKV tool. Its profile
+discovery can issue a small data-out command even before the dump starts.
 """
 
+import argparse
 import base64
 import ctypes as C
 import datetime as dt
@@ -35,6 +39,8 @@ STOCK_HASH = '144be6b1b81d2d27dd96f7d29cd27c4f951d8cf9eb8ad3afe753fb4fa5731b4c'
 INQUIRY_LENGTHS = (4, 5, 8, 36, 73, 74, 75, 92, 93, 94, 95, 96, 97, 98, 128, 254, 255)
 # All CDBs are built here; no arbitrary command can be provided from the CLI.
 INITIAL_INQUIRY = bytes((0x12, 0, 0, 0, 36, 0))
+SDF_BOOT_ID = bytes.fromhex('3c060000300000002000')
+STOCK_BOOT_ID = bytes.fromhex('4d543139333920426f6f7420436f6465000000ea7e1500ea28008fe2000c90e8')
 PROBES = (
     tuple((f'inquiry_{n}', bytes((0x12, 0, 0, 0, n, 0)), n)
           for n in INQUIRY_LENGTHS if n != 36)
@@ -52,7 +58,7 @@ PROBES = (
 ALLOWED_CDBS = {(INITIAL_INQUIRY, 36)} | {(cdb, length) for _, cdb, length in PROBES}
 CAPACITY = bytes.fromhex('25 00 00 00 00 00 00 00 00 00')
 READ_LBA16 = bytes.fromhex('28 00 00 00 00 10 00 00 01 00')
-ALLOWED_CDBS.update(((CAPACITY, 8), (READ_LBA16, 2048)))
+ALLOWED_CDBS.update(((CAPACITY, 8), (READ_LBA16, 2048), (SDF_BOOT_ID, 32)))
 
 
 class ScsiPassThrough(C.Structure):
@@ -301,7 +307,7 @@ def sample_bd(win, handle, probes):
     return dict(result, outcome='repeat_equal' if samples[0] == samples[1] else 'repeat_mismatch')
 
 
-def collect(win, log):
+def collect(win, log, boot_id_only=False):
     for letter in win.optical_letters():
         drive = {'drive_letter': letter, 'probes': {}}
         log['drives'].append(drive)
@@ -323,6 +329,14 @@ def collect(win, log):
             drive['identity'] = identity
             drive['matches_jb7'] = is_jb7(identity)
             if drive['matches_jb7']:
+                if boot_id_only:
+                    log['buffer_contents_read_attempted'] = True
+                    probe = win.read_cdb(handle, SDF_BOOT_ID, 32)
+                    boot_id = good_data(probe)
+                    probe['matches_stock_boot_id'] = boot_id == STOCK_BOOT_ID if len(boot_id) == 32 else None
+                    drive['probes']['sdf_boot_id'] = probe
+                    log['buffer_contents_read_performed'] |= bool(boot_id)
+                    continue
                 for name, cdb, length in PROBES:
                     drive['probes'][name] = win.read_cdb(handle, cdb, length)
                 drive['summary'] = probe_summary(drive['probes'])
@@ -392,7 +406,8 @@ def sdf_call(exe, args):
 def backup_preflight(log, directory):
     report = log['backup_preflight'] = {
         'outcome': 'collecting', 'flash_compatibility': 'not_verified',
-        'write_test_performed': False, 'calls': [], 'acquisitions': []}
+        'write_test_performed': False, 'external_tool_may_send_data_out': False,
+        'calls': [], 'acquisitions': []}
     paths = [Path(os.environ[key]) / 'MakeMKV' / 'sdftool.exe'
              for key in ('ProgramFiles(x86)', 'ProgramFiles') if os.environ.get(key)]
     exe = next((path for path in paths if path.is_file()), None)
@@ -409,6 +424,7 @@ def backup_preflight(log, directory):
         report['calls'].append(entry)
         return entry
 
+    report['external_tool_may_send_data_out'] = True
     info, help_result = call('--info'), call('help')
     if (info.get('exit_code') != 0 or help_result.get('exit_code') != 0
             or 'drive tool sdf present' not in info['output'].lower()
@@ -448,6 +464,13 @@ def backup_preflight(log, directory):
 
 
 def main():
+    parser = argparse.ArgumentParser(description='Collect Windows diagnostics for ASUS JB7 1.01.')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--boot-id-only', action='store_true',
+                      help='Identify the JB7 and issue only the SDF boot-identification read')
+    mode.add_argument('--sdf-backup', action='store_true',
+                      help='Also invoke MakeMKV to attempt two backups; may send data-out')
+    args = parser.parse_args()
     timestamp = dt.datetime.now(dt.timezone.utc)
     directory = Path(__file__).resolve().parent
     filename = 'jb7-diagnostics-' + timestamp.strftime('%Y%m%d-%H%M%S-%f') + '.json'
@@ -461,28 +484,35 @@ def main():
         except OSError as exc:
             print(f'Could not create the JSON log: {exc}', file=sys.stderr)
             return 2
-    log = {'schema_version': 5, 'utc_started': timestamp.isoformat(), 'system': platform.system(),
+    log = {'schema_version': 6, 'utc_started': timestamp.isoformat(), 'system': platform.system(),
            'system_version': platform.version(), 'machine': platform.machine(),
            'python_version': platform.python_version(), 'python_pointer_bits': C.sizeof(C.c_void_p) * 8,
-            'drives': [], 'device_write_performed': False,
-           'buffer_contents_read_performed': False}
+           'drives': [], 'diagnostic_data_out_sent': False,
+           'buffer_contents_read_attempted': False, 'buffer_contents_read_performed': False}
     print(f'Log: {path}', flush=True)
     exit_code = 0
     with handle:
         try:
-            log['optional_local_dump'] = local_dump(directory)
+            if not args.boot_id_only:
+                log['optional_local_dump'] = local_dump(directory)
             if sys.platform != 'win32':
                 log['error'] = 'Device collection requires Windows.'
                 exit_code = 2
             else:
-                collect(Windows(), log)
-                print('Checking backup tool support. Please keep the drive connected.', flush=True)
-                backup_preflight(log, path.parent)
-                print('Backup result:', log['backup_preflight']['outcome'], flush=True)
+                collect(Windows(), log, boot_id_only=args.boot_id_only)
+                if args.sdf_backup:
+                    print('Checking backup tool support. Please keep the drive connected.', flush=True)
+                    backup_preflight(log, path.parent)
+                    print('Backup result:', log['backup_preflight']['outcome'], flush=True)
                 matches = [d for d in log['drives'] if d.get('matches_jb7')]
                 if not matches:
                     log['result_note'] = 'No drive reported the expected model and revision.'
                     exit_code = 1
+                elif args.boot_id_only:
+                    if not any(len(good_data(d['probes']['sdf_boot_id'])) == 32
+                               for d in matches if 'sdf_boot_id' in d['probes']):
+                        log['result_note'] = 'The SDF boot-identification read did not return 32 bytes.'
+                        exit_code = 1
                 elif not any(inquiry_result(d['probes']['inquiry_96']) is not None
                              for d in matches if 'inquiry_96' in d['probes']):
                     log['result_note'] = 'Target identified, but no usable 96-byte INQUIRY probe.'

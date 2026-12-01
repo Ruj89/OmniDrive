@@ -26,9 +26,9 @@ class Jb7ReadPathTests(unittest.TestCase):
     def entries(self, offset, count):
         return [struct.unpack_from('<II', self.image, offset + i * 8) for i in range(count)]
 
-    def read_prefix(self, entry, boundary, cdb, media):
+    def read_prefix(self, entry, boundary, cdb, media, *, last_sector=None, stubs=()):
         """Run stock code until parameters are prepared or the handler returns."""
-        from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB
+        from unicorn import Uc, UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_THUMB
         from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_SP
 
         uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
@@ -43,6 +43,14 @@ class Jb7ReadPathTests(unittest.TestCase):
         uc.mem_write(0x01ff9dd4, bytes([media]))
         for addr in (0x02000e1c, 0x02000e28):
             uc.mem_write(addr, bytes.fromhex('ef be ad de'))
+        if last_sector is not None:
+            uc.mem_write(0x02000e18, struct.pack('<I', last_sector))
+
+        def return_from_stub(machine, _address, _size, _data):
+            machine.reg_write(UC_ARM_REG_PC, machine.reg_read(UC_ARM_REG_LR))
+
+        for address in stubs:
+            uc.hook_add(UC_HOOK_CODE, return_from_stub, begin=address, end=address)
         uc.reg_write(UC_ARM_REG_SP, 0x02002ff0)
         uc.reg_write(UC_ARM_REG_LR, 0x02000001)
         uc.emu_start(entry | 1, boundary, count=256)
@@ -68,6 +76,18 @@ class Jb7ReadPathTests(unittest.TestCase):
                         uc = self.read_prefix(entry, boundary, cdb, media)
                         self.assertEqual(uc.mem_read(0x02000e28, 4), struct.pack('<I', count))
                         self.assertEqual(uc.mem_read(0x02000e1c, 4), struct.pack('<I', lba + bias))
+
+    @unittest.skipUnless(importlib.util.find_spec('unicorn'), 'Offline analysis requires Unicorn')
+    def test_bd_standard_reads_force_logical_format_before_data_reader(self):
+        from unicorn.arm_const import UC_ARM_REG_R0
+
+        for cdb in ('28080000001000000100', 'a80800000010000000010000'):
+            uc = self.read_prefix(0xb4a18, 0x197e04, bytes.fromhex(cdb), 0xc0,
+                                  last_sector=0x110000, stubs=(0xf6078, 0x49bf6))
+            self.assertEqual(uc.mem_read(0x02000e20, 4), struct.pack('<I', 16))
+            self.assertEqual(uc.mem_read(0x02000e1c, 4), struct.pack('<I', 0x100010))
+            self.assertEqual(uc.mem_read(0x04050064, 4), bytes.fromhex('10 cc bb aa'))
+            self.assertEqual(uc.reg_read(UC_ARM_REG_R0), 8)
 
     @unittest.skipUnless(importlib.util.find_spec('unicorn'), 'Offline analysis requires Unicorn')
     def test_read_cd_fields_drive_native_format_or_invalid_field_sense(self):

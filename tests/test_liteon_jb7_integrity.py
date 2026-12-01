@@ -306,5 +306,125 @@ class HldsStockCmacTests(unittest.TestCase):
             jb7_builder.build(wrong, lambda _: self.fail('Unknown dump reached CMAC code'))
 
 
+@unittest.skipUnless(importlib.util.find_spec('unicorn'), 'Offline analysis requires Unicorn')
+class Jb7UpdateModelTests(unittest.TestCase):
+    def setUp(self):
+        from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB
+        from unicorn import arm_const
+
+        self.arm = arm_const
+        self.stock = stock_image('jb7')
+        self.stage = 0x01000000
+        self.stop = 0x02002f00
+        self.uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+        for base, size in ((0, len(self.stock)), (0x00400000, 0x10000),
+                           (self.stage, 0x400000), (0x01ff8000, 0xb000),
+                           (0x04000000, 0x90000), (0x04200000, 0x10000)):
+            self.uc.mem_map(base, size)
+        self.uc.mem_write(0, self.stock)
+        self.put(0x02000df0, self.stage)
+        self.put(0x02000df4, 0x380000)
+
+    def put(self, address, value):
+        self.uc.mem_write(address, struct.pack('<I', value))
+
+    def word(self, address):
+        return struct.unpack('<I', self.uc.mem_read(address, 4))[0]
+
+    def run_cdb(self, entry, cdb, limit=10000):
+        self.uc.mem_write(0x02000ee0, cdb)
+        self.uc.reg_write(self.arm.UC_ARM_REG_SP, 0x02002ff0)
+        self.uc.reg_write(self.arm.UC_ARM_REG_LR, self.stop | 1)
+        self.uc.emu_start(entry | 1, self.stop, count=limit)
+        self.assertEqual(self.uc.reg_read(self.arm.UC_ARM_REG_PC), self.stop)
+
+    def test_sdf_read_buffer_returns_stock_boot_bytes(self):
+        self.run_cdb(0xa0eec, bytes.fromhex('3c060000300000002000'))
+        self.assertEqual(self.word(0x040300e8), 0)
+        self.assertEqual(self.word(0x04042154), 32)
+        self.assertEqual(self.uc.mem_read(0x02000de6, 1), b'\x01')
+        self.assertEqual(self.uc.mem_read(self.stage, 32), self.stock[0x3000:0x3020])
+
+    @unittest.skipUnless(OPENSSL, 'Candidate build requires OpenSSL 3')
+    def test_decoded_candidate_matches_after_modeled_spi_programming(self):
+        from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
+
+        key_hex = jb7_builder.reference_key()
+        candidate = jb7_builder.build(self.stock, lambda data: jb7_builder.aes_cmac(key_hex, data))
+        flash = bytearray(self.stock)
+        erases, pages, cmac_calls, writer_calls = [], [], [], []
+        chunk = b''
+
+        def stub(machine, address, _size, _):
+            r0, r1, r2, r3 = (machine.reg_read(reg) for reg in (
+                self.arm.UC_ARM_REG_R0, self.arm.UC_ARM_REG_R1,
+                self.arm.UC_ARM_REG_R2, self.arm.UC_ARM_REG_R3))
+            if address == 0x42ade:  # Host DMA into staging memory.
+                self.assertEqual(self.word(0x04042154), len(chunk))
+                machine.mem_write(self.stage + self.word(0x040300e8), chunk)
+            elif address == 0x1965e4:
+                cmac_calls.append(tuple(addr - self.stage for addr in (r0, r1, r2)))
+            elif address == 0x17ff70:
+                # The encrypted authentication overlay and engine are not modeled.
+                self.assertEqual((r0, r1), (0x14000, 0xc00))
+                self.assertEqual(machine.mem_read(self.stage + r0, r1), self.stock[r0:r0 + r1])
+                self.assertEqual(machine.mem_read(r2, 0x28), self.stock[0x10618:0x10640])
+            elif address == 0x196986:
+                writer_calls.append((r0, r1, r2, r3))
+                return
+            elif address == 0x1729e:  # Synthetic writer completion handshake.
+                self.put(0x04002058, self.word(0x04002058) | 0x20)
+                return
+            if address in (0x17ff70, 0x1965e4, 0x195ba4):
+                machine.reg_write(self.arm.UC_ARM_REG_R0, 1)
+            machine.reg_write(self.arm.UC_ARM_REG_PC, machine.reg_read(self.arm.UC_ARM_REG_LR))
+
+        def spi(machine, _access, _address, _size, value, _):
+            if not value & 2:
+                return
+            packet = bytes(machine.mem_read(0x02001000, 260))
+            op, address = packet[0], int.from_bytes(packet[1:4], 'big')
+            if op in (0x20, 0xd8):
+                length = 0x1000 if op == 0x20 else 0x10000
+                self.assertEqual(address % length, 0)
+                self.assertLessEqual(address + length, len(flash))
+                flash[address:address + length] = b'\xff' * length
+                erases.append((address, length))
+            elif op == 2:
+                self.assertEqual(address % 256, 0)
+                self.assertEqual(flash[address:address + 256], b'\xff' * 256)
+                flash[address:address + 256] = packet[4:]
+                pages.append(address)
+            elif op == 5:
+                machine.mem_write(0x02001001, b'\0')
+            elif op == 0x0b:
+                machine.mem_write(0x02001005, bytes(flash[address:address + 256]))
+            else:
+                self.assertIn(op, (4, 6))
+
+        for address in (0xa8622, 0xa863e, 0x46d9e, 0x42ade, 0x1968ac, 0xf6078,
+                        0x17f86, 0x1965e4, 0x17ff70, 0x42ee6, 0xa6988, 0x196986,
+                        0x195ba4, 0xa618a, 0xa6152, 0xa6108, 0x1729e):
+            self.uc.hook_add(UC_HOOK_CODE, stub, begin=address, end=address)
+        self.put(0x04011088, 1)
+        self.put(0x04011010, 2)
+        self.uc.hook_add(UC_HOOK_MEM_WRITE, spi, begin=0x0401100c, end=0x0401100c)
+        self.uc.hook_add(UC_HOOK_MEM_READ, lambda *_: self.put(0x04010008, 0),
+                         begin=0x04010008, end=0x04010008)
+
+        for offset in range(0, len(candidate), 0x8000):
+            chunk = candidate[offset:offset + 0x8000]
+            cdb = b'\x3b\x06\0' + offset.to_bytes(3, 'big') + len(chunk).to_bytes(3, 'big') + b'\0'
+            self.run_cdb(0xa2e48, cdb, limit=80_000_000)
+        self.assertEqual(self.uc.mem_read(self.stage, len(candidate)), candidate)
+        self.assertEqual(cmac_calls, list(PAYLOAD['jb7']))
+        self.assertEqual(writer_calls, [(0x10000, 0x10000, 0x1f0000, 3)])
+        expected_erases = ([(a, 0x10000) for a in range(0x10000, 0x1e0000, 0x10000)]
+                           + [(a, 0x1000) for a in range(0x1ec000, 0x1f0000, 0x1000)])
+        self.assertEqual(erases, expected_erases)
+        self.assertEqual(pages, [p for a, size in expected_erases for p in range(a, a + size, 256)])
+        self.assertTrue(flash == candidate, 'All bytes in modeled flash must match the candidate')
+
+
 if __name__ == '__main__':
     unittest.main()
